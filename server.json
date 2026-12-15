@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.svatrous/longtake",
-  "description": "Drive Longtake Studio from an agent: AI video takes on your own API key, characters, drafts, costs",
+  "description": "Drive Longtake Studio from an agent: AI video from your balance or own API key, drafts, costs",
   "repository": {
     "url": "https://github.com/svatrous/longtake-mcp",
     "source": "github"
   },
   "websiteUrl": "https://longtake.studio/mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "longtake-mcp",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "transport": {
         "type": "stdio"
       },
