@@ -7,12 +7,12 @@
     "source": "github"
   },
   "websiteUrl": "https://longtake.studio/mcp",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "longtake-mcp",
-      "version": "1.0.3",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },

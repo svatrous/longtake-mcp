@@ -112,6 +112,22 @@ async function api(pathname, options = {}) {
   return body;
 }
 
+/* A call the studio charges for. Its refusal for want of money or of a key says «your balance», and in a team's
+   project that is the team's (WEB-530): passed on as it is, it sends the person to top up an account that does not
+   pay there. The project is asked about only then. */
+const NO_MEANS = /^(BALANCE_TOO_SMALL|KEY_REJECTED|NEEDS_\w+_KEY)$/;
+async function paidCall(route, body) {
+  try {
+    return await api(route, { method: 'POST', body: JSON.stringify(body) });
+  } catch (e) {
+    if (NO_MEANS.test(e.code || '')) {
+      const project = (await api('/api/state').catch(() => null))?.projects?.find((p) => p.id === body.projectId);
+      if (project?.teamId) e.message += ' This is a team\'s project, so the balance and the keys meant here are the team\'s: an admin of the team tops it up or adds a key. Topping up this account\'s own balance changes nothing here.';
+    }
+    throw e;
+  }
+}
+
 const text = (data) => ({
   content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
 });
@@ -333,14 +349,14 @@ function keepPaidSheet(dataUrl) {
    tool is registered, so it cannot be built from /api/state — adding an engine to the studio
    means adding its id here (estimate_cost asks the studio, POST /api/estimate, WEB-387). */
 const MODEL_IDS = [
-  'dreamina-seedance-2-5-260628', 'dreamina-seedance-2-5-flash-261115', 'dreamina-seedance-2-0-260128',
+  'dreamina-seedance-2-6-261215', 'dreamina-seedance-2-5-260628', 'dreamina-seedance-2-5-flash-261115', 'dreamina-seedance-2-0-260128',
   'dreamina-seedance-2-0-fast-260128', 'dreamina-seedance-2-0-mini-260615',
   // 1.2 since WEB-290: Google switches gemini-omni-1.1-flash off on 3.12.2026 (the studio shoots that id on 1.2)
   'gemini-omni-1.2-flash',
   // the three Veo 3.1 ids left on 22.10.2026, when Google switched them off in the Gemini API (WEB-289)
   'kling-3.0', 'kling-3.0-turbo', 'kling-3.0-omni', 'kling-4.0', 'kling-4.0-flash',
 ];
-const MODEL_NOTE = 'defaults to Seedance 2.0. Seedance: 4–15 s, adaptive ratio, references and voice samples (2.5: up to 30 s, 30 references; 2.5 Flash: up to 30 s, 480p and 720p only, 10 references, no drafts). Gemini Omni 1.2: 16:9/9:16, 3–15 s (3–10 between a first and a last frame), up to 6 reference images, no voice, billed in tokens after the render. Kling 3.0 and 3.0 Turbo: 16:9/9:16/1:1, 3–15 s, no reference images. Kling 3.0 Omni: 16:9/9:16/1:1, 3–15 s, up to 7 reference images. Kling 4.0: adaptive ratio, 3–30 s, up to 4K, up to 10 reference images, sound always on; Kling 4.0 Flash: the same at 720p only, 3–20 s. No Kling model takes a voice sample or a reference clip. Prices differ by an order of magnitude — ask estimate_cost first.';
+const MODEL_NOTE = 'defaults to Seedance 2.0. Seedance: 4–15 s, adaptive ratio, references and voice samples (2.6: 720p, 1080p and 4K only, up to 30 s, 30 references, no drafts; 2.5: up to 30 s, 30 references; 2.5 Flash: up to 30 s, 480p and 720p only, 10 references, no drafts). Gemini Omni 1.2: 16:9/9:16, 3–15 s (3–10 between a first and a last frame), up to 6 reference images, no voice, billed in tokens after the render. Kling 3.0 and 3.0 Turbo: 16:9/9:16/1:1, 3–15 s, no reference images. Kling 3.0 Omni: 16:9/9:16/1:1, 3–15 s, up to 7 reference images. Kling 4.0: adaptive ratio, 3–30 s, up to 4K, up to 10 reference images, sound always on; Kling 4.0 Flash: the same at 720p only, 3–20 s. No Kling model takes a voice sample or a reference clip. Prices differ by an order of magnitude — ask estimate_cost first.';
 
 const noRate = (m, resolution) => (m.resolutions?.includes(resolution)
   ? `Cost estimate unavailable — the studio reports no rate for ${m.id} at ${resolution} (update the studio).`
@@ -365,11 +381,13 @@ const DELETES = { readOnlyHint: false, destructiveHint: true, idempotentHint: tr
 // a change that the same call makes again to the same state, and that loses nothing (noise_faces, WEB-166)
 const EDITS = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-const server = new McpServer({ name: 'seedance-studio', version: '1.0.3' }); // = npm longtake-mcp; bumped with it
+const server = new McpServer({ name: 'seedance-studio', version: '1.1.0' }); // = npm longtake-mcp; bumped with it
+
+const dollars = (cents) => (Number.isFinite(cents) ? `$${(cents / 100).toFixed(2)}` : undefined);
 
 server.tool(
   'studio_overview',
-  'Studio overview: projects with folders and scenes (ids and names), characters, assets, active renders. Call this first — all other tools use ids from here.',
+  'Studio overview: projects with folders and scenes (ids and names), characters, assets, active renders. Call this first — all other tools use ids from here. Projects of the teams this account is on are here too: `team` on a project names the team it belongs to, and `teams` lists the teams. Whatever is shot in a team\'s project is paid by the team — on its keys, else from its balance — never by this account, and everyone on the team sees it. A team with readOnly: true has no paid plan: its projects can be read, nothing new can be made in them.',
   {},
   READS,
   async () => {
@@ -378,13 +396,23 @@ server.tool(
        its balance. /api/me is read only for the balance; a studio that does not answer it leaves
        the key's word. Projects no longer lock (WEB-460): every project comes back as a tree. */
     const [s, me] = await Promise.all([api('/api/state'), api('/api/me').catch(() => null)]);
+    /* The teams (WEB-530): a studio from before them sends none, and the field is left out then, as
+       for an account on no team. The same two figures as the account's own, read of the team's payer. */
+    const teams = s.me?.teams || [];
+    const teamOf = (id) => teams.find((t) => t.id === id);
     const overview = {
       apiReady: Boolean(s.config.hasKey || me?.balance?.spendable),
-      balance: Number.isFinite(me?.balance?.cents) ? `$${(me.balance.cents / 100).toFixed(2)}` : undefined,
+      balance: dollars(me?.balance?.cents),
+      teams: teams.length ? teams.map((t) => ({
+        id: t.id, name: t.name, role: t.role, readOnly: Boolean(t.readOnly),
+        apiReady: Boolean(!t.readOnly && (t.pay?.keys?.ark?.set || t.pay?.balance?.spendable)),
+        balance: dollars(t.pay?.balance?.cents),
+      })) : undefined,
       activeRenders: s.tasks.filter((t) => t.status === 'queued' || t.status === 'running').length,
       projects: s.projects.map((p) => ({
         id: p.id,
         name: p.name,
+        team: p.teamId ? { id: p.teamId, name: teamOf(p.teamId)?.name } : undefined,
         folders: s.folders.filter((f) => f.projectId === p.id).map((f) => ({
           id: f.id,
           name: f.name,
@@ -414,8 +442,19 @@ server.tool(
   }
 );
 
-server.tool('create_project', 'Create a project (scaffolded with "Episode 1" and "Scene 1").', { name: z.string() }, CREATES, async ({ name }) => {
-  const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name }) });
+server.tool('create_project', 'Create a project (scaffolded with "Episode 1" and "Scene 1"): the account\'s own, or — with teamId — a team\'s.', {
+  name: z.string(),
+  teamId: z.string().optional().describe('id of the team the project is for (studio_overview → teams): the team owns it and pays for what is shot in it, and everyone on the team works in it. A team\'s project stays the team\'s. Omit for a project of the account\'s own, which this account pays for'),
+}, CREATES, async ({ name, teamId }) => {
+  /* Asked before the project is made (WEB-530): a studio that knows no teams would ignore the id and
+     make a personal project, and the takes in it would be this account's to pay. */
+  if (teamId) {
+    const teams = (await api('/api/me')).teams || [];
+    if (!teams.some((t) => t.id === teamId)) {
+      throw new Error(`This account is on no team with the id ${teamId} — no project was made. ${teams.length ? `Its teams: ${teams.map((t) => `${t.name} (${t.id})`).join(', ')}.` : 'It is on no team at all.'}`);
+    }
+  }
+  const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name, teamId }) });
   const s = await api('/api/state');
   const folder = s.folders.find((f) => f.projectId === p.id);
   const scene = s.scenes.find((sc) => sc.projectId === p.id);
@@ -434,7 +473,7 @@ server.tool('create_scene', 'Create a scene in a folder.', { folderId: z.string(
 
 server.tool(
   'upload_asset',
-  'Upload a local file (image, audio, or a reference clip) to the project library. Returns the name for @mentions. A library picture referenced as @name reaches the video model exactly as it is — to put a face in front of a video model, make it a character\'s portrait (create_character): that lays the anti-moderation grain on it; for a picture with faces that is nobody\'s portrait (a location, a prop, a crowd), noise_faces lays the grain on its faces only. A clip (mp4/mov, 2–30 s, 480p to 4K) mentioned as @name goes to Seedance as a reference video — motion, camera movement, pacing, an effect — and its seconds are billed as input on top of the take. The studio measures the length and frame of an audio file or a clip itself; durationSec, width and height are only a fallback for a file it cannot read.',
+  'Upload a local file (image, audio, or a reference clip) to the project\'s References (the studio\'s tab for pictures, clips and sound). Returns the name for @mentions. A picture from References mentioned as @name reaches the video model exactly as it is — to put a face in front of a video model, make it a character\'s portrait (create_character): that lays the anti-moderation grain on it; for a picture with faces that is nobody\'s portrait (a location, a prop, a crowd), noise_faces lays the grain on its faces only. A clip (mp4/mov, 2–30 s, 480p to 4K) mentioned as @name goes to Seedance as a reference video — motion, camera movement, pacing, an effect — and its seconds are billed as input on top of the take. The studio measures the length and frame of an audio file or a clip itself; durationSec, width and height are only a fallback for a file it cannot read.',
   {
     projectId: z.string(), filePath: z.string().describe('absolute path to the file'), name: z.string().optional(),
     durationSec: z.number().positive().optional().describe('length of an audio or video file in seconds — a fallback: the studio measures the file itself'),
@@ -468,9 +507,9 @@ server.tool(
 
 server.tool(
   'noise_faces',
-  'Noise the faces on a library picture (WEB-166) — the second way out of a face in a picture, beside create_character: for a location, a prop, a crowd or a wall of framed photos that is nobody\'s portrait. The studio lays its anti-moderation grain on the heads it finds in the picture, at a fixed level (60), and from then on the video models get that copy whenever the picture is mentioned as @name (Seedance still gets a picture drawn by Seedream from text clean, as it always does); the rest of the picture is untouched, and the clean file stays for previews. off: true takes the noise away again. A picture that is a character\'s portrait is refused here: its grain belongs to that character. If a take with the noised picture is still refused, make the face a character instead: its grain can be raised there.',
+  'Noise the faces on a picture in References (WEB-166) — the second way out of a face in a picture, beside create_character: for a location, a prop, a crowd or a wall of framed photos that is nobody\'s portrait. The studio lays its anti-moderation grain on the heads it finds in the picture, at a fixed level (60), and from then on the video models get that copy whenever the picture is mentioned as @name (Seedance still gets a picture drawn by Seedream from text clean, as it always does); the rest of the picture is untouched, and the clean file stays for previews. off: true takes the noise away again. A picture that is a character\'s portrait is refused here: its grain belongs to that character. If a take with the noised picture is still refused, make the face a character instead: its grain can be raised there.',
   {
-    assetId: z.string().describe('a picture in the project library (upload_asset returns its id)'),
+    assetId: z.string().describe('a picture in the project\'s References (upload_asset returns its id)'),
     off: z.boolean().optional().describe('true takes the noise away: the picture goes to the video models exactly as it is again'),
   },
   EDITS,
@@ -524,7 +563,7 @@ const sheetPrompt = (identity, style) => [
 
 server.tool(
   'generate_mocap',
-  'Generate a character mockup sheet (16:9, 4 views: full-body front and strict left profile, the same two angles as busts — the studio\'s one sheet layout). From a real-person photo (photoPaths) and/or a text description. Engine: Seedream (BytePlus), falling back to Gemini, then to Seedream through OpenRouter. Paid like the same button in the studio: the account\'s own key for that provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance. The result is saved as an asset in the library. Pass its id to create_character as imageAssetId to cast it — the sheet gets the anti-moderation grain at that moment.',
+  'Generate a character mockup sheet (16:9, 4 views: full-body front and strict left profile, the same two angles as busts — the studio\'s one sheet layout). From a real-person photo (photoPaths) and/or a text description. Engine: Seedream (BytePlus), falling back to Gemini, then to Seedream through OpenRouter. Paid like the same button in the studio: the account\'s own key for that provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance; in a team\'s project the team pays, on its key or from its balance. The result is saved as an asset in References. Pass its id to create_character as imageAssetId to cast it — the sheet gets the anti-moderation grain at that moment.',
   {
     projectId: z.string(),
     description: z.string().optional().describe('who it is; required when there are no photos; write the style right here'),
@@ -542,7 +581,7 @@ server.tool(
     const prompt = sheetPrompt(identity.trim(), refs.length ? SHEET.style.photos : SHEET.style.words);
     /* projectId books the spend to this project — without it the frame is billed to the
        studio total and never shows up in the project's own figure. */
-    const r = await api('/api/banana', { method: 'POST', body: JSON.stringify({ projectId, prompt, aspectRatio: '16:9', imageSize: '2K', referenceDataUrls: refs }) });
+    const r = await paidCall('/api/banana', { projectId, prompt, aspectRatio: '16:9', imageSize: '2K', referenceDataUrls: refs });
     /* The sheet is paid for the moment /api/banana answers, and nothing on the studio's side
        holds it until /api/assets takes it. If the studio will not store it (disk or quota full, a
        dropped connection) the picture exists only here: the agent would get an error and no sheet,
@@ -563,12 +602,12 @@ server.tool(
 
 server.tool(
   'create_character',
-  'Create a character: name (for @mentions) + appearance (a local sheet via imageFilePath, or a library assetId) + voice (audio file or assetId). The voice is locked in — it does not change from scene to scene. Creating a character renders nothing and costs nothing: the portrait is not screen-tested on save. Whether it clears content moderation shows on the first take — a refused reference is turned down before any render, at no charge, and the refusal names it; raise grainLevel or replace the portrait (a clearly animated one, or a verified actor asset://).',
+  'Create a character: name (for @mentions) + appearance (a local sheet via imageFilePath, or an assetId from References) + voice (audio file or assetId). The voice is locked in — it does not change from scene to scene. Creating a character renders nothing and costs nothing: the portrait is not screen-tested on save. Whether it clears content moderation shows on the first take — a refused reference is turned down before any render, at no charge, and the refusal names it; raise grainLevel or replace the portrait (a clearly animated one, or a verified actor asset://).',
   {
     projectId: z.string(),
     name: z.string(),
-    imageAssetId: z.string().optional().describe('an existing library asset — it becomes the character\'s portrait and gets the anti-moderation grain at that moment (the clean file stays for previews; the asset itself stays in the library). If the picture already carries a grain set for a character (another one wears it, or it was a portrait before) and grainLevel asks for a different one, this character gets a copy of its own instead and the picture stays as it is — imageAssetId in the answer then names the copy. Another character\'s own portrait file (not listed in the library) is refused: attach the picture via imageFilePath'),
-    imageFilePath: z.string().optional().describe('path to a local character sheet — preferred for a photorealistic face: the file is stored as the character\'s own (not listed in the library) and gets the automatic anti-moderation grain, the way attaching a file in Cast does'),
+    imageAssetId: z.string().optional().describe('an existing asset from References — it becomes the character\'s portrait and gets the anti-moderation grain at that moment (the clean file stays for previews; the asset itself stays in References). If the picture already carries a grain set for a character (another one wears it, or it was a portrait before) and grainLevel asks for a different one, this character gets a copy of its own instead and the picture stays as it is — imageAssetId in the answer then names the copy. Another character\'s own portrait file (not listed in References) is refused: attach the picture via imageFilePath'),
+    imageFilePath: z.string().optional().describe('path to a local character sheet — preferred for a photorealistic face: the file is stored as the character\'s own (not listed in References) and gets the automatic anti-moderation grain, the way attaching a file in Cast does'),
     voiceAssetId: z.string().optional(),
     voiceFilePath: z.string().optional().describe('path to a 2–15 s voice sample — mp3 or wav only, the video model takes nothing else; all speaking characters in one take share that 15 s window (30 s on Seedance 2.5 and 2.5 Flash)'),
     arkImageAsset: z.string().optional().describe('asset:// of a verified BytePlus actor'),
@@ -618,7 +657,7 @@ server.tool(
     });
     // the studio answers with a copy's id when the picture's grain was somebody else's (WEB-57)
     if (imageAssetId && saved.imageAssetId && saved.imageAssetId !== imageAssetId) {
-      saved.note = 'That picture already carries a grain set for a character (another one wears it, or it was a portrait before), so this character got a copy of its own at the level asked (imageAssetId now names the copy; portraitAsset describes it). The library picture, and whoever wears it, are unchanged.';
+      saved.note = 'That picture already carries a grain set for a character (another one wears it, or it was a portrait before), so this character got a copy of its own at the level asked (imageAssetId now names the copy; portraitAsset describes it). The picture in References, and whoever wears it, are unchanged.';
     }
     return text(saved);
   }
@@ -629,18 +668,19 @@ server.tool(
    check, which refuses a second final with DRAFT_ALREADY_FINISHED (server.js prepareFinish). */
 const GONE_STATUS = ['failed', 'cancelled', 'expired'];
 const finalOf = (tasks, draftId) => tasks.find((t) => t.finishOf === draftId && !GONE_STATUS.includes(t.status));
-const brief = (t) => ({ id: t.id, takeNo: t.takeNo, status: t.status });
+// `by` — who shot it, in a team's project only (the studio names nobody elsewhere)
+const brief = (t) => ({ id: t.id, takeNo: t.takeNo, status: t.status, by: t.by });
 
 server.tool(
   'generate_video',
-  'Generate a take (video) in a scene. In the prompt you can reference characters and assets by @name (see studio_overview) — the studio attaches portraits, voices and references itself. A @clip from the library goes to Seedance as a reference video (say what to take from it: "the camera movement of @clip", "the pacing of @clip"); up to 3 clips per take on the 2.0 family, 10 on 2.5, 5 on 2.5 Flash, 30 s of reference video in total, and every second of it is billed on top of the take. Write the prompt in English: Russian is not among the prompt languages of these models, and the studio translates it only if its owner switched translation on. With draft: true it shoots a Seedance 2.5 draft — 480p, billed as an ordinary 480p take — that finish_draft can later render again as the same shot in 1080p or 4K; shoot several (variants) and finish the one that works. Paid like a press in the studio: the account\'s own key for the model\'s provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance; a balance smaller than the take is refused with BALANCE_TOO_SMALL, and only the person can top it up, in the web studio. The task is async: track it via take_status.',
+  'Generate a take (video) in a scene. In the prompt you can reference characters and assets by @name (see studio_overview) — the studio attaches portraits, voices and references itself. A @clip from References goes to Seedance as a reference video (say what to take from it: "the camera movement of @clip", "the pacing of @clip"); up to 3 clips per take on the 2.0 family, 10 on 2.5, 5 on 2.5 Flash, 30 s of reference video in total, and every second of it is billed on top of the take. Write the prompt in English: Russian is not among the prompt languages of these models, and the studio translates it only if its owner switched translation on. With draft: true it shoots a Seedance 2.5 draft — 480p, billed as an ordinary 480p take — that finish_draft can later render again as the same shot in 1080p or 4K; shoot several (variants) and finish the one that works. Paid like a press in the studio: the account\'s own key for the model\'s provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance; a balance smaller than the take is refused with BALANCE_TOO_SMALL, and only the person can top it up, in the web studio. In a team\'s project the team pays instead, on its keys, else from its balance; the team\'s admins top it up, and TEAM_READ_ONLY means the team has no paid plan. The task is async: track it via take_status.',
   {
     sceneId: z.string(),
     prompt: z.string(),
     model: z.enum(MODEL_IDS).optional().describe(`${MODEL_NOTE} With draft: true the default is the model that shoots drafts (Seedance 2.5).`),
-    resolution: z.enum(['360p', '480p', '720p', '1080p', '4K']).optional().describe('defaults to 720p, the one size every engine has (a draft: 480p, the only size drafts are shot in); 360p is Omni only, 480p is Seedance only, 4K is on Seedance 2.0, Seedance 2.5, Gemini Omni 1.2, Kling 3.0, Kling 3.0 Omni and Kling 4.0'),
-    ratio: z.enum(['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional().describe('defaults to adaptive on Seedance and to 16:9 on engines that have no adaptive; 2.5 and 2.5 Flash with a first/last frame accept adaptive only'),
-    duration: z.number().int().optional().describe('4–15 sec (Seedance 2.0), 4–30 (2.5 and 2.5 Flash), 3–15 (Gemini Omni 1.2, Kling 3.0 and 3.0 Omni), 3–20 (Kling 4.0 Flash), 3–30 (Kling 4.0), or -1 = model decides (Seedance only); defaults to 8'),
+    resolution: z.enum(['360p', '480p', '720p', '1080p', '4K']).optional().describe('defaults to 720p, the one size every engine has (a draft: 480p, the only size drafts are shot in); 360p is Omni only, 480p is Seedance only (not 2.6), 4K is on Seedance 2.6, Seedance 2.0, Seedance 2.5, Gemini Omni 1.2, Kling 3.0, Kling 3.0 Omni and Kling 4.0'),
+    ratio: z.enum(['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional().describe('defaults to adaptive on Seedance and to 16:9 on engines that have no adaptive; 2.6, 2.5 and 2.5 Flash with a first/last frame accept adaptive only'),
+    duration: z.number().int().optional().describe('4–15 sec (Seedance 2.0), 4–30 (2.6, 2.5 and 2.5 Flash), 3–15 (Gemini Omni 1.2, Kling 3.0 and 3.0 Omni), 3–20 (Kling 4.0 Flash), 3–30 (Kling 4.0), or -1 = model decides (Seedance only); defaults to 8'),
     generateAudio: z.boolean().optional().describe('defaults to true'),
     variants: z.number().int().min(1).max(4).optional().describe('takes at once, defaults to 1'),
     firstFrameAssetId: z.string().optional(),
@@ -668,26 +708,23 @@ server.tool(
        attempt (Kling 4.0 and 4.0 Flash list adaptive and keep it). */
     const picked = s.config.models.find((m) => m.id === modelId);
     const defaultRatio = picked?.ratios && !picked.ratios.includes('adaptive') ? '16:9' : 'adaptive';
-    const tasks = await api('/api/generate', {
-      method: 'POST',
-      body: JSON.stringify({
-        projectId: scene.projectId,
-        sceneId: args.sceneId,
-        prompt: args.prompt,
-        cameraPhrases: args.cameraPhrases || [],
-        variants: args.variants || 1,
-        model: modelId,
-        firstFrameId: args.firstFrameAssetId || null,
-        lastFrameId: args.lastFrameAssetId || null,
-        mentionIds,
-        characterIds,
-        ratio: args.ratio || defaultRatio,
-        // a draft left without a size gets the studio's — 480p, the only one drafts have
-        resolution: args.resolution || (args.draft ? undefined : '720p'),
-        duration: args.duration ?? 8,
-        generateAudio: args.generateAudio ?? true,
-        draft: args.draft,
-      }),
+    const tasks = await paidCall('/api/generate', {
+      projectId: scene.projectId,
+      sceneId: args.sceneId,
+      prompt: args.prompt,
+      cameraPhrases: args.cameraPhrases || [],
+      variants: args.variants || 1,
+      model: modelId,
+      firstFrameId: args.firstFrameAssetId || null,
+      lastFrameId: args.lastFrameAssetId || null,
+      mentionIds,
+      characterIds,
+      ratio: args.ratio || defaultRatio,
+      // a draft left without a size gets the studio's — 480p, the only one drafts have
+      resolution: args.resolution || (args.draft ? undefined : '720p'),
+      duration: args.duration ?? 8,
+      generateAudio: args.generateAudio ?? true,
+      draft: args.draft,
     });
     /* POST /api/generate answers with slimTask, which strips resolvedPrompt — so this
        field was always empty and the agent never saw what its @mentions turned into.
@@ -708,7 +745,7 @@ server.tool(
 
 server.tool(
   'finish_draft',
-  "Finish a Seedance 2.5 draft (a take shot with generate_video draft: true) in 1080p or 4K. The model renders the SAME shot again at full size: composition, camera path, blocking, timing, faces and sound carry over, fine detail is drawn again — and so are the draft's mistakes. A new 1080p take gives a different video; an upscale works from the draft's pixels alone. Billed as an ordinary take of that size and of the draft's length on 2.5 — about $2.84 per 5 s at 16:9 in 1080p, $4.57 in 4K, at list price on the account's own key. Quote it with estimate_cost once the draft has succeeded (its values are the real ones then): model 2.5, the resolution you finish in, and duration, ratio and referenceVideoSec from the draft's take_status; its payer is this account's current one, while a final is paid the way its draft was (below). The final is a new take in the draft's scene; the draft stays. Possible for 14 days after the draft, and paid the way the draft was: a draft shot from the balance is finished from the balance, one shot on the account's own BytePlus key needs that key. A draft has one live final at a time: calling this again returns that final instead of paying twice, while a failed or deleted final can be finished again — and is paid again.",
+  "Finish a Seedance 2.5 draft (a take shot with generate_video draft: true) in 1080p or 4K. The model renders the SAME shot again at full size: composition, camera path, blocking, timing, faces and sound carry over, fine detail is drawn again — and so are the draft's mistakes. A new 1080p take gives a different video; an upscale works from the draft's pixels alone. Billed as an ordinary take of that size and of the draft's length on 2.5 — about $2.84 per 5 s at 16:9 in 1080p, $4.57 in 4K, at list price on the account's own key. Quote it with estimate_cost once the draft has succeeded (its values are the real ones then): model 2.5, the resolution you finish in, and duration, ratio and referenceVideoSec from the draft's take_status; its payer is this account's current one, while a final is paid the way its draft was (below); for a draft in a team's project give projectId too, and the payer is the team. The final is a new take in the draft's scene; the draft stays. Possible for 14 days after the draft, and paid the way the draft was: a draft shot from the balance is finished from the balance, one shot on the account's own BytePlus key needs that key; in a team's project both are the team's. A draft has one live final at a time: calling this again returns that final instead of paying twice, while a failed or deleted final can be finished again — and is paid again.",
   {
     taskId: z.string().describe('id of the draft take (from generate_video, take_status or scene_takes)'),
     resolution: z.enum(['1080p', '4K']).optional().describe('Size of the final: 1080p (the default) or 4K'),
@@ -720,15 +757,12 @@ server.tool(
     /* The list rather than /api/tasks/:id: it asks the vendors first, so a draft that has
        only just finished is already "succeeded" when the studio judges the finish. */
     const tasks = await api('/api/tasks');
-    const draft = tasks.find((t) => t.id === taskId);
+    const draft = tasks.find((t) => t.id === taskId) || tasks.find((t) => t.reshotIds?.includes(taskId));
     if (!draft) throw new Error('Take not found.');
     try {
-      const made = await api('/api/generate', {
-        method: 'POST',
-        // the draft's id and the final's size are the whole request; the studio needs the project to file it.
-        // No size, no field: a studio from before 4K finishes in 1080p and knows nothing of it
-        body: JSON.stringify({ projectId: draft.projectId, finishOfTaskId: taskId, ...(resolution ? { resolution } : {}) }),
-      });
+      // the draft's id and the final's size are the whole request; the studio needs the project to file it.
+      // No size, no field: a studio from before 4K finishes in 1080p and knows nothing of it
+      const made = await paidCall('/api/generate', { projectId: draft.projectId, finishOfTaskId: taskId, ...(resolution ? { resolution } : {}) });
       return text({
         tasks: made.map(brief),
         finishOf: taskId,
@@ -768,13 +802,14 @@ function mediaLocation(webPath) {
 
 server.tool('take_status', "Take status: queued/running/succeeded/failed + video file, last frame, token spend, and what the take was shot as: model, resolution, ratio, duration and referenceVideoSec (seconds of video input it was billed for: its @clips, and for a draft fix and its final the fixed take's own length). A failed take carries error, words to act on, and errorCode when the studio knows the kind: OUTPUT_REFUSED is the provider's filter refusing the finished video — nothing was charged, and the same request mostly gets the same answer. A Seedance 2.5 draft carries draft: true and final — its live final (1080p or 4K), or null; a final carries finishOf, the draft it was made from.", { taskId: z.string() }, READS, async ({ taskId }) => {
   const tasks = await api('/api/tasks');
-  const t = tasks.find((x) => x.id === taskId);
+  // …or a take shot again in its place under another id (reshoot, WEB-547): the studio lists every id it had
+  const t = tasks.find((x) => x.id === taskId) || tasks.find((x) => x.reshotIds?.includes(taskId));
   if (!t) throw new Error('Take not found.');
   const p = t.params || {};
   const final = p.draft ? finalOf(tasks, t.id) : undefined;
   // undefined fields drop out of the JSON: a plain take shows none of the draft ones
   return text({
-    id: t.id, takeNo: t.takeNo, status: t.status, error: t.error,
+    ...brief(t), error: t.error,
     // a code on the take itself (WEB-91): a refusal that arrives on polling has no request
     // left to answer, so it never reaches the agent through studioError's [CODE] suffix
     errorCode: t.errorCode,
@@ -790,7 +825,7 @@ server.tool('take_status', "Take status: queued/running/succeeded/failed + video
   });
 });
 
-server.tool('scene_takes', "Scene takes (brief, newest first). A Seedance 2.5 draft is marked draft: true; a draft's final carries finishOf.", { sceneId: z.string() }, READS, async ({ sceneId }) => {
+server.tool('scene_takes', "Scene takes (brief, newest first). A Seedance 2.5 draft is marked draft: true; a draft's final carries finishOf. In a team's project `by` names who shot the take.", { sceneId: z.string() }, READS, async ({ sceneId }) => {
   const tasks = await api('/api/tasks');
   return text(tasks.filter((t) => t.sceneId === sceneId).map((t) => ({
     ...brief(t), starred: t.starred || false,
@@ -799,37 +834,39 @@ server.tool('scene_takes', "Scene takes (brief, newest first). A Seedance 2.5 dr
   })));
 });
 
-server.tool('cancel_take', 'Delete a take. A queued BytePlus take is also cancelled at the provider, so its tokens are not burned. Everywhere else this is only a delete: Omni and Kling accept the render when it is created and have no cancel at all, and a take that is already running cannot be called back on any engine — it is paid for and the file is thrown away.', { taskId: TASK_ID }, DELETES, async ({ taskId }) => {
+server.tool('cancel_take', 'Delete a take. A queued BytePlus take is also cancelled at the provider, so its tokens are not burned. Everywhere else this is only a delete: Omni and Kling accept the render when it is created and have no cancel at all, and a take that is already running cannot be called back on any engine — it is paid for and the file is thrown away. In a team\'s project the take goes for the whole team: `by` in scene_takes says whose it is.', { taskId: TASK_ID }, DELETES, async ({ taskId }) => {
   await api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
   return text('Deleted.');
 });
 
 server.tool(
   'estimate_cost',
-  'Estimate generation cost before running. estimatedUSD is what this account will be charged: from its balance, or — when it shoots on its own key for that provider — the provider\'s list price on that key, which is cheaper; payer says which ("balance" — a top-up may come first, "key", or null when neither can pay), and listUSD is the list price either way. Seedance is billed in tokens (duration × width × height × 24 / 1024, at a $/M rate that differs per model and resolution); Kling is billed by the second; Gemini Omni is billed in tokens after the render, at a published count per second of video, so its figure is an estimate rather than a bill. A Seedance 2.5 draft (generate_video draft: true) costs exactly a 480p take on 2.5 — price it with that model, not the default; its final (finish_draft) costs a 1080p or 4K take on 2.5 (the size it is finished in) of the draft\'s duration and ratio, plus the draft\'s referenceVideoSec from take_status.',
+  'Estimate generation cost before running. estimatedUSD is what this account will be charged: from its balance, or — when it shoots on its own key for that provider — the provider\'s list price on that key, which is cheaper; payer says which ("balance" — a top-up may come first, "key", or null when neither can pay), and listUSD is the list price either way. For a take in a team\'s project name the project (projectId): the team pays there, and its price can differ from this account\'s. Seedance is billed in tokens (duration × width × height × 24 / 1024, at a $/M rate that differs per model and resolution); Kling is billed by the second; Gemini Omni is billed in tokens after the render, at a published count per second of video, so its figure is an estimate rather than a bill. A Seedance 2.5 draft (generate_video draft: true) costs exactly a 480p take on 2.5 — price it with that model, not the default; its final (finish_draft) costs a 1080p or 4K take on 2.5 (the size it is finished in) of the draft\'s duration and ratio, plus the draft\'s referenceVideoSec from take_status.',
   {
     resolution: z.enum(['360p', '480p', '720p', '1080p', '4K']),
     ratio: z.enum(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional(),
     durationSec: z.number().int().min(3).max(30),
     variants: z.number().int().min(1).max(4).optional(),
     model: z.enum(MODEL_IDS).optional().describe(MODEL_NOTE),
+    projectId: z.string().optional().describe('the project the take is for: the quote names its payer — the team in a team\'s project. Without it the quote is for a project of the account\'s own'),
     referenceVideoSec: z.number().min(0).max(30).optional().describe('total length of the @clips the prompt will reference — billed as input seconds on the cheaper video-input column, and never as fewer than two thirds of durationSec, rounded up (BytePlus\'s minimum; Seedance only)'),
   },
   READS,
-  async ({ resolution, ratio, durationSec, variants, model, referenceVideoSec }) => {
+  async ({ resolution, ratio, durationSec, variants, model, projectId, referenceVideoSec }) => {
     /* The studio prices it with the formulas it bills by (POST /api/estimate, WEB-387). The
        arithmetic below stays only for a studio from before that route (it answers 404). */
     try {
       return text(await api('/api/estimate', {
         method: 'POST',
-        body: JSON.stringify({ model, resolution, ratio, duration: durationSec, variants, referenceVideoSec }),
+        body: JSON.stringify({ model, resolution, ratio, duration: durationSec, variants, projectId, referenceVideoSec }),
       }));
     } catch (e) {
-      if (e.status !== 404) return text({ error: e.message });
+      // a project named and not found is a 404 too: an answer, not a studio without the route (WEB-530)
+      if (e.status !== 404 || projectId) return text({ error: e.message });
     }
     const s = await api('/api/state');
   /* The studio's own default, not the first row of the list: the list leads with the
-     newest model (2.5) while a take with no model shoots on 2.0 — so an unqualified
+     newest model (2.6) while a take with no model shoots on 2.0 — so an unqualified
      estimate quoted ~1.5x what generate_video would actually spend. */
     const m = s.config.models.find((x) => x.id === model)
       || s.config.models.find((x) => x.default)

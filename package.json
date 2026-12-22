@@ -1,7 +1,7 @@
 {
   "name": "longtake-mcp",
-  "version": "1.0.3",
-  "description": "MCP server for Longtake Studio: lets an AI agent shoot AI video (Seedance, Veo, Gemini Omni, Kling) from your balance or, cheaper, on your own API key",
+  "version": "1.1.0",
+  "description": "MCP server for Longtake Studio: lets an AI agent shoot AI video (Seedance, Gemini Omni, Kling) from your balance or, cheaper, on your own API key",
   "main": "mcp-server.js",
   "bin": {
     "longtake-mcp": "mcp-server.js"
@@ -19,7 +19,7 @@
     "model-context-protocol",
     "ai-video",
     "seedance",
-    "veo",
+    "gemini-omni",
     "kling",
     "video-generation",
     "claude-code",

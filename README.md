@@ -1,8 +1,10 @@
 # longtake-mcp
 
-MCP server for [Longtake Studio](https://longtake.studio) — every major AI video model in one studio, paid from your balance or, cheaper, on **your own API key**. With this server an AI agent (Claude Code, Codex, Cursor, any MCP client) can set up a production, cast characters with a locked voice, shoot takes on Seedance 2.0 / 2.5, Veo 3.1, Gemini Omni or Kling 3.0 / 4.0, draft cheaply and finish in 1080p or 4K, and read back the cost of every render.
+MCP server for [Longtake Studio](https://longtake.studio) — every major AI video model in one studio, paid from your balance or, cheaper, on **your own API key**. With this server an AI agent (Claude Code, Codex, Cursor, any MCP client) can set up a production, cast characters with a locked voice, shoot takes on Seedance 2.0 / 2.5 / 2.6, Gemini Omni or Kling 3.0 / 4.0, draft cheaply and finish in 1080p or 4K, and read back the cost of every render.
 
 Renders launched by an agent are billed exactly like clicks in the studio: from your balance, or — on your own provider key (BytePlus, Google, Kling, OpenRouter, fal.ai) — by the provider at its list price, which is cheaper. Agent access itself adds nothing: a take costs the same as one launched in the studio.
+
+**Teams.** On a team of [Longtake Business](https://longtake.studio/business) the agent works in the team's projects as you do: `studio_overview` lists your teams and marks their projects, `create_project` takes a `teamId`, and what is shot in a team's project is paid by the team, on its keys or from its balance, never by your account.
 
 > Longtake is the name of the software. It is not the cinematography term "long take" — though that is where the name comes from: one take of one scene is the unit of work.
 
@@ -10,16 +12,16 @@ Renders launched by an agent are billed exactly like clicks in the studio: from 
 
 | Tool | What it does |
 |---|---|
-| `studio_overview` | Projects, episodes, scenes, characters and assets — the whole studio at a glance |
-| `create_project` · `create_folder` · `create_scene` | The production structure: project → episode → scene |
+| `studio_overview` | Projects, episodes, scenes, characters and assets — the whole studio at a glance, with the projects of your teams |
+| `create_project` · `create_folder` · `create_scene` | The production structure: project → episode → scene. With `teamId` the project is the team's |
 | `create_character` | Cast a character with a portrait and a locked voice sample; `grain` sets the anti-moderation noise on the portrait |
 | `generate_mocap` | A four-view character sheet (Seedream / Nano Banana Pro) |
-| `upload_asset` | Reference images, audio and video clips for the project library |
-| `noise_faces` | Noise the faces on a library picture — a location, a crowd, a wall of photos — so they reach the video models with grain on them |
-| `estimate_cost` | The price of a take before it is shot, for whoever pays — your balance or your own key — beside the provider's list price |
+| `upload_asset` | Images, audio and video clips for the project's References |
+| `noise_faces` | Noise the faces on a picture in References — a location, a crowd, a wall of photos — so they reach the video models with grain on them |
+| `estimate_cost` | The price of a take before it is shot, for whoever pays — your balance, your own key or the team — beside the provider's list price |
 | `generate_video` | Shoot a take; `@names` in the prompt resolve to characters and assets; `draft: true` shoots a Seedance 2.5 draft |
 | `finish_draft` | Finish a Seedance 2.5 draft in 1080p or 4K — the same take, rendered sharper |
-| `take_status` · `scene_takes` | Status, file, token spend and what a take was shot as |
+| `take_status` · `scene_takes` | Status, file, token spend, what a take was shot as and, in a team's project, who shot it |
 | `cancel_take` | Delete a take (a queued BytePlus render is cancelled at the provider) |
 
 ## Setup
@@ -54,7 +56,7 @@ The full guide, with what the token can and cannot do, is at [longtake.studio/mc
 
 ## Safety
 
-The token acts as your account for the work: it shoots takes on your balance or your provider keys, inside your rate limits. It cannot read or change those keys, issue or revoke tokens, or touch billing — those routes turn an agent token away. Everything else you can do it can do too, including deleting a project, so keep it out of shared configs and revoke it in the same dialog if it leaks.
+The token acts as your account for the work: it shoots takes on your balance or your provider keys — in a team's project, on the team's — inside your rate limits. It cannot read or change those keys, issue or revoke tokens, or touch billing — those routes turn an agent token away. Everything else you can do it can do too, including deleting a project, so keep it out of shared configs and revoke it in the same dialog if it leaks.
 
 **Local files.** Three tools read a file from this machine: `upload_asset`; `create_character`, when given a portrait or a voice sample by path; and `generate_mocap`, for its reference photos. They take only media — jpg, png, webp, gif, mp3, wav, m4a, ogg, mp4, mov — and only a regular file whose first bytes really are that format, up to 89 MB. A directory, a device, a pipe or a text file renamed to `.png` is refused before anything is read or sent. What does go goes to your studio (`STUDIO_URL`), into the account the token belongs to, and nowhere else. One tool also writes: when a sheet `generate_mocap` has already paid for cannot be stored in the studio, it is saved to a new folder in this machine's temp directory (`longtake-mockup-…`), readable by you alone, and the answer gives its path.
 
