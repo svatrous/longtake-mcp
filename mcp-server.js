@@ -10,6 +10,7 @@ const { z } = require('zod');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
 
 // one trailing slash dropped: "https://longtake.studio/" + "/api/state" would ask for //api/state
@@ -121,7 +122,9 @@ async function paidCall(route, body) {
     return await api(route, { method: 'POST', body: JSON.stringify(body) });
   } catch (e) {
     if (NO_MEANS.test(e.code || '')) {
-      const project = (await api('/api/state').catch(() => null))?.projects?.find((p) => p.id === body.projectId);
+      const st = await api('/api/state').catch(() => null);
+      const id = body.projectId || st?.scenes?.find((s) => s.id === body.sceneId)?.projectId; // a film's render names only the scene
+      const project = st?.projects?.find((p) => p.id === id);
       if (project?.teamId) e.message += ' This is a team\'s project, so the balance and the keys meant here are the team\'s: an admin of the team tops it up or adds a key. Topping up this account\'s own balance changes nothing here.';
     }
     throw e;
@@ -259,6 +262,92 @@ function readMediaFile(filePath, kind) {
 
 const dataUrlOf = (file) => `data:${file.mime};base64,${file.buf.toString('base64')}`;
 
+/* ---- a Three.js film (WEB-599): a folder with a page in it ----
+   The second way a file leaves this machine, with the same thought behind it: the agent names the folder and can be
+   talked into naming the wrong one. So the folder has to hold the page that opens the film, it is never the home
+   folder or a folder above it, links are not followed, hidden files and node_modules stay, and only the kinds of
+   files a web page is made of go — by name, never one that calls itself a secret. What stayed is told. */
+const FILM_EXTS = new Set(('html htm js mjs cjs css json glsl vert frag wgsl wasm glb gltf bin obj mtl fbx stl ply drc hdr exr ktx ktx2 basis cube '
+  + 'png jpg jpeg webp gif svg avif mp3 wav ogg m4a aac flac opus ttf otf woff woff2 mp4 webm').split(' '));
+const SECRET_NAME = /(^|[._-])(secrets?|credentials?|tokens?|passwords?|service-?account|private-?key)([._-]|$)/i;
+const FILM_MAX = { files: 2000, bytes: 300 * 2 ** 20, fileBytes: 95 * 2 ** 20 }; // films.js LIMITS: the studio refuses more anyway
+// the page's own title is the film's name, as in the studio's slate (public/film-files.js titleOf)
+const NO_TITLE = /^(document|untitled.*|index(\.html)?|vite\b.*|(react|webpack|my) app|three\.?js( (app|scene|animation))?)$/i;
+function filmTitle(html) {
+  const title = (/<title[^>]*>([^<]{1,200})<\/title>/i.exec(html.slice(0, 64 * 1024))?.[1] || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  return NO_TITLE.test(title) ? '' : title;
+}
+function readFilmFolder(folder, entry) {
+  const root = path.resolve(folder);
+  if (process.platform === 'win32' && /^(\\\\|\/\/)/.test(root)) throw new Error(`${root} is a network or device path — only a folder on this machine can be sent.`);
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`${root} is not a folder.`);
+  const real = fs.realpathSync(root);
+  const home = fs.realpathSync(os.homedir());
+  if (home === real || home.startsWith(real.endsWith(path.sep) ? real : real + path.sep)) throw new Error(`${root} is not a film's folder — nothing was sent. Name the folder that holds the film and nothing else.`);
+  const page = entry || 'index.html';
+  if (!/\.html?$/i.test(page) || !fs.existsSync(path.join(real, page))) throw new Error(`There is no page ${page} in ${root} — nothing was sent. Name the page that opens the film in \`entry\`.`);
+  const files = []; const left = [];
+  let bytes = 0;
+  const walk = (dir, under) => {
+    for (const d of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const rel = under ? `${under}/${d.name}` : d.name;
+      if (d.isDirectory() && !d.name.startsWith('.') && d.name !== 'node_modules') { walk(path.join(dir, d.name), rel); continue; }
+      const ext = path.extname(d.name).slice(1).toLowerCase();
+      if (!d.isFile() || d.name.startsWith('.') || !FILM_EXTS.has(ext) || SECRET_NAME.test(d.name)) { left.push(rel); continue; }
+      const abs = path.join(dir, d.name);
+      const { size } = fs.statSync(abs);
+      bytes += size;
+      if (size > FILM_MAX.fileBytes) throw new Error(`${rel} is ${mb(size)} MB; one file of a film can be up to ${mbFloor(FILM_MAX.fileBytes)} MB — nothing was sent.`);
+      if (files.length >= FILM_MAX.files || bytes > FILM_MAX.bytes) throw new Error(`${root} is larger than a film can be (${FILM_MAX.files} files, ${mbFloor(FILM_MAX.bytes)} MB) — nothing was sent. Name the folder of the built film alone.`);
+      files.push({ path: rel, abs, size });
+    }
+  };
+  walk(real, '');
+  for (const f of files) f.sha = createHash('sha256').update(fs.readFileSync(f.abs)).digest('hex');
+  return { entry: page.split(path.sep).join('/'), title: filmTitle(fs.readFileSync(path.join(real, page), 'utf8')), files, left };
+}
+async function sendFilmFiles(film, files) {
+  const bySha = new Map(files.map((f) => [f.sha, f]));
+  const queue = [...(film.missing || [])];
+  let last = film;
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+    for (let sha = queue.shift(); sha; sha = queue.shift()) {
+      const f = bySha.get(sha);
+      const answer = await api(`/api/films/${film.id}/files/${sha}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', ...AUTH_HEADER }, body: fs.readFileSync(f.abs) });
+      if (!answer.missing || !last.missing || answer.missing.length <= last.missing.length) last = answer;
+    }
+  }));
+  return last;
+}
+/* The film as the studio has it, waited for while its check runs, and the picture of a dozen of its moments. */
+const FILM_WAIT_MS = 45e3; // under the minute some hosts give a tool
+async function filmAnswer(film, extra = {}) {
+  const until = Date.now() + FILM_WAIT_MS;
+  while (film.state === 'checking' && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 3000));
+    film = await api(`/api/films/${encodeURIComponent(film.id)}`);
+  }
+  const { sheet, priceCents, minutes, redraw, side, ...rest } = film;
+  const resolution = Object.keys(FILM_SIDES).find((k) => FILM_SIDES[k] === side) || 'own';
+  const redrawn = !film.basedOn || film.state !== 'ready' ? undefined
+    : redraw ? { stretches: redraw, note: redraw.length ? 'Only these stretches (seconds) are drawn and paid for; the rest is kept from the take.' : 'The picture is the same: only the soundtrack is replaced.' }
+      : 'The whole film is drawn again: nothing of the take can be kept (its size, frame rate or encoder differs, or the take is gone).';
+  const next = {
+    checking: film.waiting ? 'All graphics cards are busy or one is just starting: the check waits in line, for half an hour at most, and begins by itself. Call film_status with this id.'
+      : 'The check is running on a graphics card. Call film_status with this id.',
+    ready: `Look at the picture, then tell the person the price, ${dollars(priceCents)}, and render with render_film only on their yes.`,
+    problems: film.problems?.some((p) => p.kind === 'same')
+      ? 'The studio sees no difference from the take. If something small did change, call check_film again and name the seconds in changed, or leave basedOn out to draw the whole film.'
+      : 'The film cannot be rendered like this. Fix the problems in the code and call check_film again: only changed files are sent.',
+  }[film.state];
+  const answer = text({ ...rest, resolution, price: dollars(priceCents), aboutMinutes: minutes, redrawn, next, ...extra });
+  if (sheet && film.state !== 'checking') {
+    const res = await fetch(STUDIO_URL + sheet, { headers: AUTH_HEADER }).catch(() => null);
+    if (res?.ok) answer.content.push({ type: 'image', data: Buffer.from(await res.arrayBuffer()).toString('base64'), mimeType: 'image/jpeg' });
+  }
+  return answer;
+}
+
 /* Length of a voice sample, in seconds — the studio stores it and checks two limits before
    a render (each clip at least 2 s, all clips in one take within the model's window). In the
    browser the number comes from an <audio> element; here it is read out of the file itself.
@@ -349,14 +438,14 @@ function keepPaidSheet(dataUrl) {
    tool is registered, so it cannot be built from /api/state — adding an engine to the studio
    means adding its id here (estimate_cost asks the studio, POST /api/estimate, WEB-387). */
 const MODEL_IDS = [
-  'dreamina-seedance-2-6-261215', 'dreamina-seedance-2-5-260628', 'dreamina-seedance-2-5-flash-261115', 'dreamina-seedance-2-0-260128',
+  'dreamina-seedance-2-6-261215', 'dreamina-seedance-2-6-flash-261215', 'dreamina-seedance-2-5-260628', 'dreamina-seedance-2-5-flash-261115', 'dreamina-seedance-2-0-260128',
   'dreamina-seedance-2-0-fast-260128', 'dreamina-seedance-2-0-mini-260615',
   // 1.2 since WEB-290: Google switches gemini-omni-1.1-flash off on 3.12.2026 (the studio shoots that id on 1.2)
   'gemini-omni-1.2-flash',
   // the three Veo 3.1 ids left on 22.10.2026, when Google switched them off in the Gemini API (WEB-289)
   'kling-3.0', 'kling-3.0-turbo', 'kling-3.0-omni', 'kling-4.0', 'kling-4.0-flash',
 ];
-const MODEL_NOTE = 'defaults to Seedance 2.0. Seedance: 4–15 s, adaptive ratio, references and voice samples (2.6: 720p, 1080p and 4K only, up to 30 s, 30 references, no drafts; 2.5: up to 30 s, 30 references; 2.5 Flash: up to 30 s, 480p and 720p only, 10 references, no drafts). Gemini Omni 1.2: 16:9/9:16, 3–15 s (3–10 between a first and a last frame), up to 6 reference images, no voice, billed in tokens after the render. Kling 3.0 and 3.0 Turbo: 16:9/9:16/1:1, 3–15 s, no reference images. Kling 3.0 Omni: 16:9/9:16/1:1, 3–15 s, up to 7 reference images. Kling 4.0: adaptive ratio, 3–30 s, up to 4K, up to 10 reference images, sound always on; Kling 4.0 Flash: the same at 720p only, 3–20 s. No Kling model takes a voice sample or a reference clip. Prices differ by an order of magnitude — ask estimate_cost first.';
+const MODEL_NOTE = 'defaults to Seedance 2.0. Seedance: 4–15 s, adaptive ratio, references and voice samples (2.6: 720p, 1080p and 4K only, up to 30 s, 30 references, no drafts; 2.6 Flash: up to 30 s, 480p, 720p and 1080p, 10 references, no drafts; 2.5: up to 30 s, 30 references; 2.5 Flash: up to 30 s, 480p and 720p only, 10 references, no drafts). Gemini Omni 1.2: 16:9/9:16, 3–15 s (3–10 between a first and a last frame), up to 6 reference images, no voice, billed in tokens after the render. Kling 3.0 and 3.0 Turbo: 16:9/9:16/1:1, 3–15 s, no reference images. Kling 3.0 Omni: 16:9/9:16/1:1, 3–15 s, up to 7 reference images. Kling 4.0: adaptive ratio, 3–30 s, up to 4K, up to 10 reference images, sound always on; Kling 4.0 Flash: the same at 720p only, 3–20 s. No Kling model takes a voice sample or a reference clip. Prices differ by an order of magnitude — ask estimate_cost first.';
 
 const noRate = (m, resolution) => (m.resolutions?.includes(resolution)
   ? `Cost estimate unavailable — the studio reports no rate for ${m.id} at ${resolution} (update the studio).`
@@ -381,7 +470,7 @@ const DELETES = { readOnlyHint: false, destructiveHint: true, idempotentHint: tr
 // a change that the same call makes again to the same state, and that loses nothing (noise_faces, WEB-166)
 const EDITS = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-const server = new McpServer({ name: 'seedance-studio', version: '1.1.0' }); // = npm longtake-mcp; bumped with it
+const server = new McpServer({ name: 'seedance-studio', version: '1.2.0' }); // = npm longtake-mcp; bumped with it
 
 const dollars = (cents) => (Number.isFinite(cents) ? `$${(cents / 100).toFixed(2)}` : undefined);
 
@@ -609,7 +698,7 @@ server.tool(
     imageAssetId: z.string().optional().describe('an existing asset from References — it becomes the character\'s portrait and gets the anti-moderation grain at that moment (the clean file stays for previews; the asset itself stays in References). If the picture already carries a grain set for a character (another one wears it, or it was a portrait before) and grainLevel asks for a different one, this character gets a copy of its own instead and the picture stays as it is — imageAssetId in the answer then names the copy. Another character\'s own portrait file (not listed in References) is refused: attach the picture via imageFilePath'),
     imageFilePath: z.string().optional().describe('path to a local character sheet — preferred for a photorealistic face: the file is stored as the character\'s own (not listed in References) and gets the automatic anti-moderation grain, the way attaching a file in Cast does'),
     voiceAssetId: z.string().optional(),
-    voiceFilePath: z.string().optional().describe('path to a 2–15 s voice sample — mp3 or wav only, the video model takes nothing else; all speaking characters in one take share that 15 s window (30 s on Seedance 2.5 and 2.5 Flash)'),
+    voiceFilePath: z.string().optional().describe('path to a 2–15 s voice sample — mp3 or wav only, the video model takes nothing else; all speaking characters in one take share that 15 s window (30 s on Seedance 2.6, 2.6 Flash, 2.5 and 2.5 Flash)'),
     arkImageAsset: z.string().optional().describe('asset:// of a verified BytePlus actor'),
     arkVoiceAsset: z.string().optional(),
     grainLevel: z.number().int().min(10).max(100).optional().describe('strength of the anti-moderation grain on the portrait, 10–100 (default 60): the percent of black the darkest grain cell may reach. The grain lies on the heads the studio finds in the picture (the whole picture when it finds no face); costume, props and background reach the model untouched. Raise it when Seedance 2.5 refuses a face that 2.0 accepts; the clean portrait is kept for previews, only the copy shown to the video model changes'),
@@ -673,14 +762,14 @@ const brief = (t) => ({ id: t.id, takeNo: t.takeNo, status: t.status, by: t.by }
 
 server.tool(
   'generate_video',
-  'Generate a take (video) in a scene. In the prompt you can reference characters and assets by @name (see studio_overview) — the studio attaches portraits, voices and references itself. A @clip from References goes to Seedance as a reference video (say what to take from it: "the camera movement of @clip", "the pacing of @clip"); up to 3 clips per take on the 2.0 family, 10 on 2.5, 5 on 2.5 Flash, 30 s of reference video in total, and every second of it is billed on top of the take. Write the prompt in English: Russian is not among the prompt languages of these models, and the studio translates it only if its owner switched translation on. With draft: true it shoots a Seedance 2.5 draft — 480p, billed as an ordinary 480p take — that finish_draft can later render again as the same shot in 1080p or 4K; shoot several (variants) and finish the one that works. Paid like a press in the studio: the account\'s own key for the model\'s provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance; a balance smaller than the take is refused with BALANCE_TOO_SMALL, and only the person can top it up, in the web studio. In a team\'s project the team pays instead, on its keys, else from its balance; the team\'s admins top it up, and TEAM_READ_ONLY means the team has no paid plan. The task is async: track it via take_status.',
+  'Generate a take (video) in a scene. In the prompt you can reference characters and assets by @name (see studio_overview) — the studio attaches portraits, voices and references itself. A @clip from References goes to Seedance as a reference video (say what to take from it: "the camera movement of @clip", "the pacing of @clip"); up to 3 clips per take on the 2.0 family, 10 on 2.6 and 2.5, 5 on 2.6 Flash and 2.5 Flash, 30 s of reference video in total, and every second of it is billed on top of the take. Write the prompt in English: Russian is not among the prompt languages of these models, and the studio translates it only if its owner switched translation on. With draft: true it shoots a Seedance 2.5 draft — 480p, billed as an ordinary 480p take — that finish_draft can later render again as the same shot in 1080p or 4K; shoot several (variants) and finish the one that works. Paid like a press in the studio: the account\'s own key for the model\'s provider when it may use own keys (Premium, or an account created before 26 Nov 2026) and holds one, otherwise the balance; a balance smaller than the take is refused with BALANCE_TOO_SMALL, and only the person can top it up, in the web studio. In a team\'s project the team pays instead, on its keys, else from its balance; the team\'s admins top it up, and TEAM_READ_ONLY means the team has no paid plan. The task is async: track it via take_status.',
   {
     sceneId: z.string(),
     prompt: z.string(),
     model: z.enum(MODEL_IDS).optional().describe(`${MODEL_NOTE} With draft: true the default is the model that shoots drafts (Seedance 2.5).`),
     resolution: z.enum(['360p', '480p', '720p', '1080p', '4K']).optional().describe('defaults to 720p, the one size every engine has (a draft: 480p, the only size drafts are shot in); 360p is Omni only, 480p is Seedance only (not 2.6), 4K is on Seedance 2.6, Seedance 2.0, Seedance 2.5, Gemini Omni 1.2, Kling 3.0, Kling 3.0 Omni and Kling 4.0'),
-    ratio: z.enum(['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional().describe('defaults to adaptive on Seedance and to 16:9 on engines that have no adaptive; 2.6, 2.5 and 2.5 Flash with a first/last frame accept adaptive only'),
-    duration: z.number().int().optional().describe('4–15 sec (Seedance 2.0), 4–30 (2.6, 2.5 and 2.5 Flash), 3–15 (Gemini Omni 1.2, Kling 3.0 and 3.0 Omni), 3–20 (Kling 4.0 Flash), 3–30 (Kling 4.0), or -1 = model decides (Seedance only); defaults to 8'),
+    ratio: z.enum(['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']).optional().describe('defaults to adaptive on Seedance and to 16:9 on engines that have no adaptive; 2.6, 2.6 Flash, 2.5 and 2.5 Flash with a first/last frame accept adaptive only'),
+    duration: z.number().int().optional().describe('4–15 sec (Seedance 2.0), 4–30 (2.6, 2.6 Flash, 2.5 and 2.5 Flash), 3–15 (Gemini Omni 1.2, Kling 3.0 and 3.0 Omni), 3–20 (Kling 4.0 Flash), 3–30 (Kling 4.0), or -1 = model decides (Seedance only); defaults to 8'),
     generateAudio: z.boolean().optional().describe('defaults to true'),
     variants: z.number().int().min(1).max(4).optional().describe('takes at once, defaults to 1'),
     firstFrameAssetId: z.string().optional(),
@@ -800,6 +889,73 @@ function mediaLocation(webPath) {
   return auth ? { url, auth } : { url };
 }
 
+/* Three.js films (WEB-599): the person's own code, written here with them, drawn on the studio's cards. */
+const FILM_SIDES = { '720p': 720, '1080p': 1080, '1440p': 1440, '4K': 2160 };
+const FILM_ID = z.string().regex(/^flm_[0-9a-f]{16}$/, 'a film id from check_film: flm_…');
+server.tool(
+  'check_film',
+  `Send a film made of code — a web page that draws itself with Canvas 2D, SVG, CSS, Three.js, PixiJS or anything else — to the studio and have it checked — the step before render_film, free. The studio does not write or change the film: it draws the page frame by frame on its graphics cards, much faster than a laptop, and joins the frames and the soundtrack into an MP4. The answer is the price of the render, any problems, and a picture with a dozen moments of the film to look at.
+What the page needs: everything of its own is inside the folder (node_modules is not sent), and from the internet it takes only libraries and fonts of public CDNs — cdn.jsdelivr.net, unpkg.com, esm.sh, cdnjs.cloudflare.com, Google Fonts; every other address is closed there, and the film's length is known. Best is one object on the page: window.longtake = { duration: 180, fps: 30, width: 1080, height: 1920, audio: 'mix.mp3', ready: promise, render(t) { … } } — render(t) draws the moment t (seconds) on the page's canvas and may return a canvas or ImageData (a page without a canvas, or with HTML over it, is taken as it looks); with it any second is drawn at once, on several cards in parallel. Without render(t) the page's own requestAnimationFrame loop is stepped frame by frame from zero, which works but costs more. The page's clock, timers and Math.random are the studio's: the same second always looks the same. The soundtrack is one file mixed in advance; sound the page plays by itself is not recorded. window.LONGTAKE_RENDER is true there, so the page can skip a start screen and draw at full quality.`,
+  {
+    projectId: z.string(),
+    folder: z.string().describe('absolute path to the folder of the built film: the page and the files it loads, nothing else'),
+    entry: z.string().optional().describe('the page that opens the film, relative to the folder; index.html when left out'),
+    name: z.string().optional().describe('the film\'s name, shown on its take; the <title> of the page when left out'),
+    durationSec: z.number().positive().max(1200).optional().describe('only when the page does not say it in window.longtake'),
+    fps: z.number().int().min(1).max(60).optional(),
+    width: z.number().int().min(16).max(3840).optional(),
+    height: z.number().int().min(16).max(3840).optional(),
+    audio: z.string().optional().describe('the soundtrack file, relative to the folder'),
+    resolution: z.enum(['own', ...Object.keys(FILM_SIDES)]).optional().describe('the size the studio draws the film in, by the smaller side, whatever its code says; own — the size the code names. Left out: as it was last chosen for this film, else own. Three.js, SVG and CSS are drawn sharp in any of them; a page that draws on a 2D canvas has to take its size from window.LONGTAKE_SIZE ({ width, height }, undefined when nothing was chosen). A larger picture costs more'),
+    hdr: z.boolean().optional().describe('true — beside the usual MP4 make a second one in 10-bit HDR, where lamps, fire and the sun are brighter than white. It works for a film drawn on a canvas, by lights and colors above 1 — on a 2D canvas such a color is written color(srgb 3 2 0.9); it costs more. Left out: as it was last chosen for this film, else no. Offer it, do not turn it on by yourself'),
+    basedOn: z.string().optional().describe('the id of the finished take this film is a corrected version of: only what changed is drawn and paid for, the rest is kept from that take'),
+    changed: z.array(z.object({ from: z.number().min(0), to: z.number().min(0) })).max(200).optional().describe('with basedOn: the stretches you know you changed, in seconds. The studio compares the film with the take every second or two and adds what it finds, but a change shorter than that is known only from you'),
+    fixedNotes: z.array(z.string()).max(100).optional().describe('with basedOn: ids of the notes (from film_notes) this version answers; they are ticked off in the new take'),
+  },
+  RENDERS,
+  async ({ projectId, folder, entry, name, durationSec, fps, width, height, audio, resolution, hdr, basedOn, changed, fixedNotes }) => {
+    const found = readFilmFolder(folder, entry);
+    const film = await api('/api/films', {
+      method: 'POST',
+      body: JSON.stringify({
+        projectId, name: name || found.title || path.basename(path.resolve(folder)), entry: found.entry, duration: durationSec, fps, width, height, audio, basedOn, changed, fixed: fixedNotes, hdr,
+        side: resolution && (FILM_SIDES[resolution] || null),
+        files: found.files.map(({ path: p, size, sha }) => ({ path: p, size, sha })),
+      }),
+    });
+    const sent = film.missing?.length || 0;
+    return filmAnswer(await sendFilmFiles(film, found.files), {
+      filesSent: sent, filesAlreadyThere: found.files.length - sent,
+      notSent: found.left.length ? [...found.left.slice(0, 20), ...(found.left.length > 20 ? [`…and ${found.left.length - 20} more`] : [])] : undefined,
+    });
+  },
+);
+server.tool('film_status', 'What the check of a film found: its state (checking, ready, problems), the price of the render, the problems, and a picture with a dozen moments of it. Waits up to 45 seconds while the check runs.', { filmId: FILM_ID }, READS, async ({ filmId }) => filmAnswer(await api(`/api/films/${encodeURIComponent(filmId)}`)));
+server.tool(
+  'film_notes',
+  `The person's notes on a finished film made of code: what to change at which second. Without takeId — the newest film with unanswered notes. Fix them in the code, then call check_film with basedOn: the take's id, changed: the seconds you touched and fixedNotes: the ids of the notes you answered.`,
+  { takeId: TASK_ID.optional() },
+  READS,
+  async ({ takeId }) => {
+    const takes = (await api('/api/tasks')).filter((t) => t.engine === 'threejs' && t.status === 'succeeded');
+    const open = (t) => (t.filmNotes || []).filter((n) => !n.done);
+    const t = takeId ? takes.find((x) => x.id === takeId) : takes.find((x) => open(x).length);
+    if (!t) return text(takeId ? 'No finished film with this id.' : 'No film has unanswered notes.');
+    return text({ takeId: t.id, take: t.takeNo, film: t.prompt, projectId: t.projectId, sceneId: t.sceneId, durationSec: t.params?.duration, notes: open(t).map(({ id, at, text: words }) => ({ id, atSec: at, text: words })) });
+  },
+);
+server.tool(
+  'render_film',
+  'Render a checked film: it becomes a take in the scene, drawn on several cards at once and paid from the balance. Costs real money: call it only after the person has seen the price from check_film and said yes to it. The price is fixed — it does not grow if the render takes longer, and it comes back whole if the studio cannot finish the film. Then follow the take with take_status (progress goes from 0 to 1).',
+  {
+    filmId: FILM_ID,
+    sceneId: z.string(),
+    priceUSD: z.number().positive().describe('the price check_film named and the person agreed to, e.g. 3.07; the studio refuses any other'),
+  },
+  RENDERS,
+  async ({ filmId, sceneId, priceUSD }) => text(await paidCall(`/api/films/${encodeURIComponent(filmId)}/render`, { sceneId, priceCents: Math.round(priceUSD * 100) })),
+);
+
 server.tool('take_status', "Take status: queued/running/succeeded/failed + video file, last frame, token spend, and what the take was shot as: model, resolution, ratio, duration and referenceVideoSec (seconds of video input it was billed for: its @clips, and for a draft fix and its final the fixed take's own length). A failed take carries error, words to act on, and errorCode when the studio knows the kind: OUTPUT_REFUSED is the provider's filter refusing the finished video — nothing was charged, and the same request mostly gets the same answer. A Seedance 2.5 draft carries draft: true and final — its live final (1080p or 4K), or null; a final carries finishOf, the draft it was made from.", { taskId: z.string() }, READS, async ({ taskId }) => {
   const tasks = await api('/api/tasks');
   // …or a take shot again in its place under another id (reshoot, WEB-547): the studio lists every id it had
@@ -820,7 +976,9 @@ server.tool('take_status', "Take status: queued/running/succeeded/failed + video
     final: p.draft ? (final ? brief(final) : null) : undefined,
     finishOf: t.finishOf,
     videoFile: mediaLocation(t.videoFile),
+    hdrFile: t.hdrFile ? mediaLocation(t.hdrFile) : undefined, // a film drawn in HDR: the same film in 10 bits (WEB-607)
     lastFrame: mediaLocation(t.lastFrame),
+    progress: t.progress, // a film on the studio's cards: 0 to 1 (WEB-599)
     tokens: t.usage?.total_tokens || null,
   });
 });

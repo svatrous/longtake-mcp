@@ -8,7 +8,7 @@ Renders launched by an agent are billed exactly like clicks in the studio: from 
 
 > Longtake is the name of the software. It is not the cinematography term "long take" — though that is where the name comes from: one take of one scene is the unit of work.
 
-## What the agent gets — 14 tools
+## What the agent gets — 18 tools
 
 | Tool | What it does |
 |---|---|
@@ -23,6 +23,11 @@ Renders launched by an agent are billed exactly like clicks in the studio: from 
 | `finish_draft` | Finish a Seedance 2.5 draft in 1080p or 4K — the same take, rendered sharper |
 | `take_status` · `scene_takes` | Status, file, token spend, what a take was shot as and, in a team's project, who shot it |
 | `cancel_take` | Delete a take (a queued BytePlus render is cancelled at the provider) |
+| `check_film` · `film_status` | Send a film made of code — the folder with its page — and have it checked for free: what is wrong with it, a dozen of its moments in one picture and the price of the render |
+| `render_film` | Render the checked film on the studio's graphics cards: it becomes a take, paid from your balance at the price the check named |
+| `film_notes` | Read the notes you left on a finished film, each at its second; a corrected version renders only the changed scenes again |
+
+**Films made of code (Kodama, beta).** The agent writes an animation as a web page — Canvas 2D, SVG, CSS, Three.js, PixiJS — and the studio draws it frame by frame into a finished video, up to 4K, with an HDR file beside it if you ask. The guide is at [longtake.studio/guides/three-js-animation](https://longtake.studio/guides/three-js-animation).
 
 ## Setup
 
@@ -58,7 +63,7 @@ The full guide, with what the token can and cannot do, is at [longtake.studio/mc
 
 The token acts as your account for the work: it shoots takes on your balance or your provider keys — in a team's project, on the team's — inside your rate limits. It cannot read or change those keys, issue or revoke tokens, or touch billing — those routes turn an agent token away. Everything else you can do it can do too, including deleting a project, so keep it out of shared configs and revoke it in the same dialog if it leaks.
 
-**Local files.** Three tools read a file from this machine: `upload_asset`; `create_character`, when given a portrait or a voice sample by path; and `generate_mocap`, for its reference photos. They take only media — jpg, png, webp, gif, mp3, wav, m4a, ogg, mp4, mov — and only a regular file whose first bytes really are that format, up to 89 MB. A directory, a device, a pipe or a text file renamed to `.png` is refused before anything is read or sent. What does go goes to your studio (`STUDIO_URL`), into the account the token belongs to, and nowhere else. One tool also writes: when a sheet `generate_mocap` has already paid for cannot be stored in the studio, it is saved to a new folder in this machine's temp directory (`longtake-mockup-…`), readable by you alone, and the answer gives its path.
+**Local files.** Three tools read a file from this machine: `upload_asset`; `create_character`, when given a portrait or a voice sample by path; and `generate_mocap`, for its reference photos. They take only media — jpg, png, webp, gif, mp3, wav, m4a, ogg, mp4, mov — and only a regular file whose first bytes really are that format, up to 89 MB. A directory, a device, a pipe or a text file renamed to `.png` is refused before anything is read or sent. `check_film` sends a folder instead: the page you name and the kinds of files a web page is made of, never hidden files, `node_modules`, links or files that call themselves a secret, never your home folder or one above it; the answer lists what stayed behind. What does go goes to your studio (`STUDIO_URL`), into the account the token belongs to, and nowhere else. One tool also writes: when a sheet `generate_mocap` has already paid for cannot be stored in the studio, it is saved to a new folder in this machine's temp directory (`longtake-mockup-…`), readable by you alone, and the answer gives its path.
 
 **HTTPS only.** The token travels over `https://`, or over plain `http://` to a studio on this machine (`localhost`, `127.0.0.1`, `[::1]`). Any other `http://` address is refused before a request is made.
 
